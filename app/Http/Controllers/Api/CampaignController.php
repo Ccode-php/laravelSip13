@@ -379,50 +379,47 @@ class CampaignController extends Controller
      */
     private function statsFor(int $campaignId): array
     {
-        $rows = CampaignRecipient::where('campaign_id', $campaignId)
-            ->selectRaw('status, (finished_at IS NOT NULL) AS done, COUNT(*) AS c, COALESCE(SUM(played), 0) AS p')
-            ->groupBy('status', 'done')
-            ->get();
+        $skey = 'COALESCE(subscriber_id, 0)';
+        $rkey = 'CASE WHEN subscriber_id IS NULL THEN id ELSE 0 END';
+
+        $perSubscriber = CampaignRecipient::query()
+            ->where('campaign_id', $campaignId)
+            ->toBase()
+            ->selectRaw("{$skey} AS skey, {$rkey} AS rkey")
+            ->selectRaw("MAX(CASE WHEN status = 'answered' THEN 1 ELSE 0 END) AS has_answered")
+            ->selectRaw("MAX(CASE WHEN status = 'answered' AND finished_at IS NOT NULL THEN 1 ELSE 0 END) AS answered_done")
+            ->selectRaw("MAX(CASE WHEN status = 'answered' AND played = 1 THEN 1 ELSE 0 END) AS was_played")
+            ->selectRaw("MAX(CASE WHEN status = 'ringing' THEN 1 ELSE 0 END) AS has_ringing")
+            ->selectRaw("MAX(CASE WHEN status IN ('pending', 'ringing') THEN 1 ELSE 0 END) AS is_open")
+            ->groupBy(DB::raw($skey), DB::raw($rkey));
+
+        $row = DB::query()
+            ->fromSub($perSubscriber, 'g')
+            ->selectRaw('COUNT(*) AS total')
+            ->selectRaw('COALESCE(SUM(CASE WHEN has_answered = 1 AND answered_done = 0 THEN 1 ELSE 0 END), 0) AS in_call')
+            ->selectRaw('COALESCE(SUM(CASE WHEN answered_done = 1 THEN 1 ELSE 0 END), 0) AS answered')
+            ->selectRaw('COALESCE(SUM(CASE WHEN was_played = 1 THEN 1 ELSE 0 END), 0) AS played')
+            ->selectRaw('COALESCE(SUM(CASE WHEN has_answered = 0 AND has_ringing = 1 THEN 1 ELSE 0 END), 0) AS ringing')
+            ->selectRaw('COALESCE(SUM(CASE WHEN has_answered = 0 AND is_open = 1 AND has_ringing = 0 THEN 1 ELSE 0 END), 0) AS pending')
+            ->selectRaw('COALESCE(SUM(CASE WHEN has_answered = 0 AND is_open = 0 THEN 1 ELSE 0 END), 0) AS not_answered')
+            ->first();
 
         $stats = [
-            'total' => 0,
-            'pending' => 0,
-            'ringing' => 0,
-            'in_call' => 0,
-            'answered' => 0,
-            'played' => 0,
-            'busy' => 0,
-            'no_answer' => 0,
-            'failed' => 0,
-            'skipped' => 0,
+            'total' => (int) $row->total,
+            'pending' => (int) $row->pending,
+            'ringing' => (int) $row->ringing,
+            'in_call' => (int) $row->in_call,
+            'answered' => (int) $row->answered,
+            'played' => (int) $row->played,
+            'not_answered' => (int) $row->not_answered,
         ];
 
-        foreach ($rows as $row) {
-            $count = (int) $row->c;
-
-            $stats['total'] += $count;
-
-            if ($row->status === 'answered') {
-                if ((int) $row->done === 1) {
-                    $stats['answered'] += $count;
-                    $stats['played'] += (int) $row->p;
-                } else {
-                    $stats['in_call'] += $count;
-                }
-
-                continue;
-            }
-
-            if (array_key_exists($row->status, $stats) && $row->status !== 'total') {
-                $stats[$row->status] += $count;
-            }
-        }
-
-        $stats['finished'] = $stats['answered'] + $stats['busy'] + $stats['no_answer'] + $stats['failed'] + $stats['skipped'];
+        $stats['finished'] = $stats['answered'] + $stats['not_answered'];
         $stats['percent'] = $stats['total'] > 0
             ? (int) round($stats['finished'] / $stats['total'] * 100)
             : 0;
 
         return $stats;
     }
+
 }
