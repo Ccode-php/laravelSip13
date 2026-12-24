@@ -79,6 +79,15 @@ class AsteriskConfigService
             $lines[] = 'outbound_proxy=' . $this->v($trunk->outbound_proxy);
         }
 
+        // Kanallar soni: Asterisk shu songa yetganda endpointni "band" deb hisoblaydi.
+        // Asosiy cheklovni baribir Laravel (CampaignDispatcher::freeChannels) ushlaydi,
+        // bu qator esa `pjsip show endpoint` da limitni ko‘rsatib turadi.
+        $maxCalls = (int) $trunk->max_concurrent_calls;
+
+        if ($maxCalls > 0) {
+            $lines[] = "device_state_busy_at={$maxCalls}";
+        }
+
         $lines[] = '';
         $lines[] = "[{$name}-aor]";
         $lines[] = 'type=aor';
@@ -96,6 +105,16 @@ class AsteriskConfigService
                 $lines[] = 'realm=' . $this->v($trunk->realm);
             }
 
+            $lines[] = '';
+        } else {
+            // IP bo‘yicha ulanish (login/parol yo‘q): provayder serveridan kelgan
+            // paketlar shu endpointga tegishli deb tanilishi uchun identify kerak.
+            // Busiz Asterisk "No matching endpoint found" deb javob beradi.
+            // Eslatma: ikki IP-trunk bir xil host ga ega bo‘lsa, birinchisi yutadi.
+            $lines[] = "[{$name}-identify]";
+            $lines[] = 'type=identify';
+            $lines[] = "endpoint={$name}";
+            $lines[] = 'match=' . $this->v($trunk->host);
             $lines[] = '';
         }
 

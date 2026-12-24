@@ -7,9 +7,11 @@ use App\Models\Campaign;
 use App\Models\CampaignRecipient;
 use App\Models\Subscriber;
 use App\Models\SubscriberGroup;
+use App\Support\RecipientGroups;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
+
 
 class CampaignController extends Controller
 {
@@ -251,42 +253,17 @@ class CampaignController extends Controller
     public function recipients(Request $request, Campaign $campaign)
     {
         $request->validate([
-            'status' => [
-                'nullable',
-                Rule::in(['pending', 'ringing', 'answered', 'busy', 'no_answer', 'failed', 'skipped']),
-            ],
+            'status' => ['nullable', Rule::in(RecipientGroups::FILTERS)],
             'per_page' => ['nullable', 'integer', 'min:1', 'max:200'],
         ]);
 
-        $query = $campaign->recipients()
-            ->select([
-                'id',
-                'campaign_id',
-                'subscriber_id',
-                'name',
-                'group_name',
-                'phone',
-                'attempt',
-                'max_attempts',
-                'status',
-                'sip_reason',
-                'error_message',
-                'started_at',
-                'answered_at',
-                'finished_at',
-                'next_attempt_at',
-                'duration',
-                'played',
-                'created_at',
-            ])
-            ->orderBy('id');
-
-        if ($request->filled('status')) {
-            $query->where('status', $request->input('status'));
-        }
-
         return response()->json(
-            $query->paginate((int) $request->input('per_page', 50))
+            RecipientGroups::paginate(
+                CampaignRecipient::query()->where('campaign_id', $campaign->id),
+                $request->input('status'),
+                newestFirst: false,
+                perPage: (int) $request->input('per_page', 50)
+            )
         );
     }
 
