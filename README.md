@@ -2,11 +2,7 @@
 
 Vue (veb) → Laravel API + MySQL → Asterisk (AMI orqali) → SIP trunk → provayder.
 
-<<<<<<< HEAD
-## hesh nina
-=======
 Bu qo‘llanma **yangi Ubuntu 24.04 server**ga noldan o‘rnatish uchun. Bo‘limlarni **ketma-ket** bajaring, har bo‘lim oxirida tekshirish bor. Tartib:
->>>>>>> f72307f (deploy: o'rnatish qo'llanmasi va k8s yamllari va boshqa ozgarishlar)
 
 1. Ubuntu tayyorlash
 2. Asterisk o‘rnatish va sozlash (serverning o‘zida, podda emas)
@@ -14,8 +10,8 @@ Bu qo‘llanma **yangi Ubuntu 24.04 server**ga noldan o‘rnatish uchun. Bo‘li
 4. Kubernetes yamllarini yaratish
 5. Podlarni ishga tushirish (MySQL, Laravel, listener, Reverb, Vue)
 6. Birinchi sozlash va tekshirish
-7. Xavfsizlik devori (ufw) va portlar
-8. NAT / provayder bilan ulanish
+7. Xavfsizlik devori (ufw) va portlar (bir yoki ikki tarmoq)
+8. Provayder tarmog‘iga ulanish va trunk
 9. Yangi versiyani chiqarish
 10. Muammolar
 
@@ -273,6 +269,8 @@ Faylda `ASTERISK_AMI_HOST` qatorini toping (`Ctrl+W`, so‘ng yozing, `Enter`) v
   ASTERISK_AMI_HOST: "192.168.1.155"     # <- o‘zingizning IP
 ```
 
+Server **ikki interfeysli** bo‘lsa (8.1), bu yerga provayder tarmog‘idagi IP ni emas, **ichki (boshqaruv) interfeys IP sini** yozing (masalan `192.168.56.155`): u provayder tarmog‘iga bog‘liq emas, shuning uchun o‘zgarmaydi.
+
 Xohlasangiz `APP_URL` ni ham `http://SERVER_IP` ga o‘zgartiring. Tekshirish: `grep ASTERISK_AMI_HOST laravel/laravel-deployment.yaml`
 
 ### 4.4 Rasm (image) teglarini qo‘lda yozish
@@ -329,7 +327,7 @@ Parollarni o‘zingiz o‘ylab topmaysiz, `openssl rand` o‘zi yaratadi:
 
 - `AMI_PASS` 2.3-bo‘limda yaratilib `manager.conf` ga yoziladi, bu yerda esa o‘sha fayldan o‘qib Secret'ga qo‘yiladi, shuning uchun ikkalasi doim bir xil.
 - `DB_PASS` shu yerda yaratiladi va faqat Secret'ga yoziladi. MySQL ham, Laravel ham parolni shu Secret'dan oladi. Keyin ko‘rish kerak bo‘lsa: `kubectl -n avtosip get secret laravel-secret -o jsonpath='{.data.DB_PASSWORD}' | base64 -d; echo`
-- **Muhim:** MySQL parolni birinchi ishga tushganda diskka yozib qo‘yadi. Keyin Secret'ni boshqa `DB_PASS` bilan qayta yaratsangiz, Laravel MySQL'ga kira olmaydi. Qayta yaratish kerak bo‘lsa, eski parolni saqlang yoki MySQL ma'lumotlarini (`kubectl -n avtosip delete pvc mysql-pv-claim`) o‘chirib, noldan boshlang.
+- **Muhim:** MySQL `MYSQL_ROOT_PASSWORD` ni faqat **birinchi marta** (baza diski bo‘sh paytida) o‘qiydi va parolning *xesh*ini diskka yozadi (parolning o‘zini emas). Keyin Secret'dagi `DB_PASSWORD` ni o‘zgartirsangiz, MySQL eski parolda qoladi va Laravel unga kira olmaydi. Parolni almashtirish tartibi 11-bo‘limda.
 
 Secret ichidagi to‘rt kalit: `APP_KEY`, `DB_PASSWORD` (MySQL root paroli ham shu), `ASTERISK_AMI_SECRET`, `REVERB_APP_SECRET`.
 
@@ -414,16 +412,27 @@ Jonli kuzatish: `sudo asterisk -rvvv`.
 > Hammasi ishlab bo‘lgandan **keyin** yoqamiz. Shunda nimadir ishlamay qolsa, sababi ufw ekani aniq bo‘ladi.
 > **Birinchi bo‘lib 22 (SSH) ni oching**, aks holda serverdan chiqib ketasiz.
 
+Avval server nechta tarmoqda ekanini aniqlang:
+
+```bash
+ip -br a
+```
+
+- **Bitta tarmoq** (provayder va boshqaruv bir kabelda): 7.1.
+- **Ikki tarmoq** (masalan VirtualBox: provayder tarmog‘i + ichki boshqaruv tarmog‘i): 7.2. Xavfsizroq, ishlab chiqarish uchun shuni tavsiya qilamiz.
+
 | Port | Protokol | Nima uchun | Kimga ochiladi |
 |---|---|---|---|
-| 22 | TCP | SSH | hamma (yoki faqat sizning IP) |
-| 80 | TCP | Veb (Traefik) | hamma / ichki tarmoq |
-| 443 | TCP | HTTPS (keyinchalik sertifikat qo‘ysangiz) | hamma |
+| 22 | TCP | SSH | boshqaruv tarmog‘i (yoki faqat sizning IP) |
+| 80 | TCP | Veb (Traefik) | boshqaruv tarmog‘i |
+| 443 | TCP | HTTPS (keyinchalik sertifikat qo‘ysangiz) | boshqaruv tarmog‘i |
 | 5060 | UDP | SIP (signalizatsiya) | **faqat provayder IP** |
-| **10000–20000** | **UDP** | **RTP, ya'ni ovoz** | **faqat provayder IP** (yoki hamma) |
+| **10000–20000** | **UDP** | **RTP, ya'ni ovoz** (kiruvchi tomoni) | **faqat provayder tarmog‘i** (masalan `10.25.0.0/16`); chiquvchi ovoz uchun qoida kerak emas |
 | 5038 | TCP | AMI | **faqat k3s podlari** (pod tarmog‘i qoidasi ichiga kiradi) |
 | 6443 | TCP | k3s API | faqat boshqa kompyuterdan `kubectl` kerak bo‘lsa |
 | 3306, 8000, 8080 | — | MySQL, Laravel, Reverb | **ochilmaydi**, ular faqat klaster ichida |
+
+### 7.1 Bitta tarmoq
 
 ```bash
 sudo ufw default deny incoming
@@ -441,9 +450,6 @@ sudo ufw allow from 10.43.0.0/16        # servislar
 sudo ufw allow from PROVAYDER_IP to any port 5060 proto udp
 sudo ufw allow from PROVAYDER_IP to any port 10000:20000 proto udp
 
-# Provayder IP si noma'lum yoki o‘zgaruvchan bo‘lsa, ovozni hamma uchun oching:
-# sudo ufw allow 10000:20000/udp
-
 sudo ufw enable
 sudo ufw status verbose
 ```
@@ -451,13 +457,163 @@ sudo ufw status verbose
 > **Sinov:** boshqa kompyuterdan `http://SERVER_IP/` ochilishini tekshiring. Faqat serverning o‘zida ochilib, tashqaridan ochilmasa, ufw podlar yo‘nalishini to‘sgan. Yechim: `sudo ufw default allow routed`.
 > Podlar rasm tortolmasa yoki internetga chiqolmasa ham shu qoida yordam beradi.
 
-FreePBX bilan sinovda (ikkala server bir LAN da) provayder IP si o‘rniga FreePBX IP si ishlatiladi.
+### 7.2 Ikki tarmoq (qoidalar interfeysga bog‘lanadi)
+
+Misol: `enp0s3` — provayder tarmog‘i (`10.25.2.101`), `enp0s8` — ichki boshqaruv tarmog‘i (`192.168.56.155`; brauzer va PuTTY shu orqali kiradi). Provayder SIP serveri `10.25.250.10`. O‘zingizning nom va IP laringizni yozing.
+
+Asosiy qoida: **22, 80, 443 faqat ichki interfeysda ochiladi.** Provayder tarmog‘iga faqat SIP (faqat provayder SIP IP si uchun) va ovoz portlari (provayder tarmog‘i uchun) ochiladi.
+
+> **Ovoz haqida:** xabarni biz o‘ynatamiz, ya’ni RTP bizdan chiqadi. ufw faqat **kiruvchi** paketlarni nazorat qiladi, chiquvchilari `default allow outgoing` bilan ruxsat etilgan, shuning uchun bizdan ketayotgan ovoz uchun qoida kerak emas. Lekin RTP ikki tomonlama: provayder ham bizga paket yuboradi, ba’zan SIP serverdan boshqa IP dan. Shuning uchun 10000–20000 kiruvchi qoidasi SIP IP siga emas, butun provayder tarmog‘iga ochiladi (tarmoq yopiq bo‘lgani uchun xavfsiz).
+
+> Qoidalar qaytadan quriladi (`reset`). SSH ulanishingiz ichki interfeys orqali bo‘lsa uzilmaydi, lekin ehtiyot uchun VirtualBox oynasidagi konsolni ochiq tuting. Buyruqlarni **bitta blok qilib** joylashtiring.
+
+```bash
+PROV_IF=enp0s3          # provayder tarmog‘iga qaragan interfeys
+LAN_IF=enp0s8           # ichki (boshqaruv) interfeys
+PROV_IP=10.25.250.10    # provayder SIP serveri
+PROV_NET=10.25.0.0/16   # provayder tarmog‘i (SIP server va ovoz serverlari shu ichida)
+
+sudo ufw --force reset
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw default allow routed
+
+# k3s (veb) provayder tarmog‘idan ko‘rinmasin. Birinchi qoida bo‘lishi shart.
+sudo ufw route insert 1 deny in on $PROV_IF
+
+# Boshqaruv tarmog‘idan: SSH va veb
+sudo ufw allow in on $LAN_IF to any port 22 proto tcp
+sudo ufw allow in on $LAN_IF to any port 80 proto tcp
+sudo ufw allow in on $LAN_IF to any port 443 proto tcp
+
+# k3s ichki trafigi (podlar -> host: AMI :5038 shu qoidaga kiradi)
+sudo ufw allow from 10.42.0.0/16
+sudo ufw allow from 10.43.0.0/16
+
+# Provayder: faqat provayder interfeysida.
+# SIP faqat provayder serveridan, ovoz (RTP) butun provayder tarmog‘idan.
+sudo ufw allow in on $PROV_IF from $PROV_IP to any port 5060 proto udp
+sudo ufw allow in on $PROV_IF from $PROV_NET to any port 10000:20000 proto udp
+
+sudo ufw enable
+sudo ufw status numbered
+```
+
+Nega `route insert 1 deny in on $PROV_IF`: k3s 80/443 portlarini NAT orqali pod ga yo‘naltiradi, bu yo‘l oddiy `allow in` qoidalarini chetlab o‘tadi. Shu sababli 22/80/443 ni interfeysga bog‘lashning o‘zi yetmaydi, veb provayder tarmog‘iga ochilib qolishi mumkin. Bu qoida k3s ga **kiruvchi** yangi ulanishlarni provayder interfeysida to‘sadi. Mavjud ulanishlarning javoblari va SIP/RTP (Asterisk to‘g‘ridan-to‘g‘ri hostda) ta’sirlanmaydi.
+
+**Tekshirish:**
+
+- Boshqaruv tarmog‘idan (masalan Windows) `http://192.168.56.155/` ochiladi, PuTTY `192.168.56.155:22` ishlaydi.
+- Provayder interfeysi IP si (`10.25.2.101`) orqali veb va SSH **ochilmaydi**.
+- Qo‘ng‘iroq o‘tadi va ovoz eshitiladi. Qo‘ng‘iroq paytida ovoz paketlari **ikki tomonga** ketayotganini ko‘ring:
+
+  ```bash
+  sudo tcpdump -ni enp0s3 udp portrange 10000-20000 -c 20
+  ```
+
+  Kelayotgan paketlarning manbasi `PROV_NET` dan tashqarida bo‘lsa (boshqa tarmoq), o‘sha manzil uchun ham RTP qoidasini qo‘shing.
 
 ---
 
-## 8. NAT va provayder
+## 8. Provayder tarmog‘iga ulanish va trunk
 
-- **Asterisk serveri to‘g‘ridan-to‘g‘ri tashqi IP da yoki provayder bilan bir tarmoqda** (masalan FreePBX, Panasonic) bo‘lsa, qo‘shimcha hech narsa kerak emas.
+### 8.1 Provayder tarmog‘iga ulanish (L2 / optik, VirtualBox)
+
+Provayderdan **shularni so‘rang**:
+
+- Sizga ajratilgan **IP, mask, gateway** (masalan `10.25.2.101/24`, gateway `10.25.2.1`)
+- **Marshrut**, agar bersa (masalan `10.25.0.0/16` — `10.25.2.1` orqali)
+- **VLAN** bormi (port tagged yoki oddiymi)
+- **SIP server IP** va port (`10.25.250.10`, `5060`), ovoz (RTP) qaysi IP lardan keladi
+- **Autentifikatsiya**: IP bo‘yicha yoki login/parol
+- **MAC cheklovi** bormi (VM adapterining MAC manzilini ularga bering)
+- Raqam formati (`+998…`, `998…`, `0…`), codec, kanallar soni
+
+**VirtualBox adapterlari** (Windows kompyuterda bitta LAN port bo‘lsa ham shunday ishlaydi):
+
+| Adapter | Rejim | Vazifasi |
+|---|---|---|
+| 1 (`enp0s3`) | **Bridged Adapter** → provayder kabeli ulangan fizik karta | Faqat SIP va ovoz |
+| 2 (`enp0s8`) | **Host-only Adapter** (`192.168.56.x`) | Windows dan veb (80) va SSH (22) |
+
+- Windows da Bridged karta xossalarida **IPv4 ni sozlamang** (hostning o‘zi bu tarmoqda IP olmasin).
+- **Internal Network** rejimini boshqaruv uchun ishlatmang: unga faqat boshqa VM lar kira oladi, Windows kira olmaydi.
+- Wi-Fi orqali bridge qilmang, faqat simli karta.
+
+**Ubuntu da provayder IP sini yozing** (`sudo nano /etc/netplan/60-provider.yaml`):
+
+```yaml
+network:
+  version: 2
+  ethernets:
+    enp0s3:                          # provayder tarmog‘iga qaragan interfeys
+      dhcp4: false
+      addresses: [10.25.2.101/24]    # provayder bergan IP/mask
+      routes:
+        - to: 10.25.0.0/16           # provayder bergan marshrut (SIP server shu tarmoqda)
+          via: 10.25.2.1             # provayder gateway i
+```
+
+```bash
+sudo chmod 600 /etc/netplan/60-provider.yaml
+sudo netplan apply
+```
+
+Provayder interfeysiga **default marshrut berishdan ehtiyot bo‘ling** (sababi pastda). SIP server sizning IP tarmog‘ingizda bo‘lmasa (masalan siz `172.10.254.11/24`, SIP server `172.10.2.10`), unga yetish uchun gateway orqali **marshrut shart**:
+
+```yaml
+      routes:
+        - to: 172.10.2.10/32
+          via: 172.10.254.1
+```
+
+Marshrut IP sini provayder bergan qiymatdan oling. Marshrut **manzilga** qaraydi, port yoki protokolga emas: bitta marshrut SIP ni ham, ovozni (RTP) ham o‘tkazadi. Faqat provayderning ovoz serveri ham marshrut qamrab olgan tarmoqda (masalan `10.25.0.0/16`) bo‘lishi kerak.
+
+**Marshrut majburiy emas**, agar:
+
+- provayder tarmog‘i sizniki bilan bir xil bo‘lsa (L2, bir xil subnet), yoki
+- netplanda provayder gateway ini **default gateway** qilib yozgan bo‘lsangiz (`routes: - to: default`, `via: ...`). U hamma yo‘nalishni, shu jumladan SIP serverni ham qoplaydi.
+
+Lekin default gateway provayder tarmog‘iga qaragani uchun serverning **internetga chiqishi** (apt, GitHub dan rasm tortish) ham shu tarmoq orqali ketadi. Provayder tarmog‘ida internet bo‘lmasa, yangilanish va rasm tortish ishlamay qoladi. Shuning uchun default gateway o‘rniga faqat provayder tarmog‘iga marshrut (`10.25.0.0/16`) yozish xavfsizroq. Tekshirish: `ip route` va `ip route get SIP_SERVER_IP`.
+
+**Tekshirish:**
+
+```bash
+ip -br a
+ip route get SIP_SERVER_IP            # "dev enp0s3" chiqishi kerak
+ping -c3 PROVAYDER_GATEWAY
+ip neigh show PROVAYDER_GATEWAY       # FAILED bo‘lsa: VLAN yoki MAC cheklovi bor
+sudo tcpdump -ni enp0s3 port 5060     # qo‘ng‘iroq paytida paketlar ko‘rinadi
+```
+
+`ASTERISK_AMI_HOST` (4.3) uchun **provayder IP sini yozmang**, ichki (boshqaruv) interfeys IP sini yozing (`192.168.56.155`).
+
+### 8.2 Trunk: IP bo‘yicha yoki login/parol bilan
+
+Trunk veb sahifadan yaratiladi. Laravel o‘zi `/etc/asterisk/laravel/pjsip_trunks.conf` ni yozadi va PJSIP ni qayta yuklaydi. **Asterisk konfiguratsiyasiga qo‘lda hech narsa yozilmaydi.**
+
+| Provayder talabi | Trunk formasida |
+|---|---|
+| **IP bo‘yicha** (login/parol yo‘q) | Host = provayder SIP IP, port = `5060`, login/parol **bo‘sh**. Laravel `[trunk-N-identify]` bo‘limini o‘zi qo‘shadi. |
+| **Login/parol** | Host, port, login va parolni kiriting. Login `from_user` bilan bir xil bo‘lsin. |
+
+IP bo‘yicha ulanishda provayder o‘z tomonida **sizning provayder tarmog‘idagi IP ngizni** (masalan `10.25.2.101`) ruxsat ro‘yxatiga qo‘shgan bo‘lishi kerak.
+
+Tekshirish:
+
+```bash
+sudo asterisk -rx "pjsip show endpoints"
+sudo asterisk -rx "pjsip show identifies"     # IP-trunk uchun: trunk-N-identify chiqishi kerak
+sudo asterisk -rx "pjsip show aors"
+```
+
+- Fayl har safar trunk saqlanganda **butunlay qayta yoziladi**, shuning uchun uni qo‘lda tahrirlamang.
+- Trunkdagi **kanallar soni** (`max_concurrent_calls`) ni Laravel o‘zi ushlaydi. Asterisk endpointiga ma’lumot uchun `device_state_busy_at` sifatida ham yoziladi.
+- Bir xil `host` li ikkita IP-trunk bo‘lsa, `identify` da birinchisi yutadi.
+
+### 8.3 NAT (faqat server router orqasida va provayder internetda bo‘lsa)
+
+- **Asterisk serveri to‘g‘ridan-to‘g‘ri tashqi IP da yoki provayder bilan bir tarmoqda** (masalan FreePBX, Panasonic, yuqoridagi 8.1) bo‘lsa, qo‘shimcha hech narsa kerak emas.
 - **Asterisk router (NAT) orqasida, provayder internetda** bo‘lsa, `pjsip.conf` dagi transportga qo‘shing:
 
   ```ini
@@ -471,7 +627,7 @@ FreePBX bilan sinovda (ikkala server bir LAN da) provayder IP si o‘rniga FreeP
   ```
 
   va routerda **UDP 5060** hamda **UDP 10000–20000** portlarini Asterisk serveriga yo‘naltiring (port forwarding). Keyin: `sudo systemctl restart asterisk`.
-- Trunkni **provayder bergan ma'lumot** bilan to‘ldiring (login/parol yoki IP bo‘yicha). Provayder ro‘yxatdan o‘tishni (REGISTER) talab qilsa, hozirgi tizim buni avtomatik qilmaydi, alohida sozlash kerak.
+- Provayder ro‘yxatdan o‘tishni (REGISTER) talab qilsa, hozirgi tizim buni avtomatik qilmaydi, alohida sozlash kerak.
 - Raqam oldiga prefiks (masalan `0`) qo‘shish tizimda hozircha yo‘q.
 
 ---
@@ -522,6 +678,11 @@ Migratsiya o‘zgargan bo‘lsa: `kubectl -n avtosip exec deploy/laravel -- php 
 | Qo‘ng‘iroq bordi, **1 soniyada uzildi** | Playback yo‘li (2.6) yoki audio fayl yo‘q: `ls /var/lib/asterisk/sounds/campaign` |
 | Qo‘ng‘iroq bor, **ovoz yo‘q** | RTP yopiq (UDP 10000–20000, ufw va router), NAT sozlamalari (8-bo‘lim) |
 | `SIP/2.0 401/403` | Provayder login/parol yoki IP ruxsati noto‘g‘ri |
+| `Failed to authenticate` | Trunk login/parol provayderdagi bilan bir xil emas. Provayder IP bo‘yicha ishlasa, login/parol maydonlarini **bo‘sh** qoldiring |
+| Provayderdan `INVITE` keladi, logda `No matching endpoint found` | IP-trunkda `identify` yo‘q. `sudo asterisk -rx "pjsip show identifies"`; chiqmasa, veb da trunkni qayta saqlang (8.2) |
+| Provayder SIP serveriga yetib bo‘lmaydi (`ip neigh` da `FAILED`, ping yo‘q) | Marshrut, VLAN yoki MAC cheklovi (8.1) |
+| Veb provayder tarmog‘idagi IP orqali ham ochiladi | 7.2 dagi `ufw route insert 1 deny in on PROV_IF` qoidasi yo‘q |
+| Windows dan `http://IP/` ochilmaydi (VirtualBox) | Boshqaruv adapteri **Internal Network** emas, **Host-only** bo‘lishi kerak (8.1) |
 | Asterisk logida `OPTIONS ... No matching endpoint` | Zararsiz, FreePBX holatni tekshiryapti |
 | `pjsip show transports` bo‘sh / 5060 band | `sudo ss -lunp \| grep 5060`. Boshqa jarayon band qilgan bo‘lsa, `/etc/asterisk/modules.conf` ga `noload = chan_sip.so` qo‘shing |
 | Veb ochiladi, jonli yangilanish yo‘q | `kubectl -n avtosip logs deploy/reverb`, ingress da `/app` borligini tekshiring |
