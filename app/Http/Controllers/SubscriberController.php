@@ -4,20 +4,34 @@ namespace App\Http\Controllers;
 
 use App\Models\Subscriber;
 use App\Models\SubscriberGroup;
+use App\Models\SubscriberPhone;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 
 class SubscriberController extends Controller
 {
+    /**
+     * Abonentlar ro'yxati.
+     *
+     * - `page` yoki `per_page` berilsa: SAHIFALANGAN javob, kategoriya bo'yicha tartiblangan
+     *   (kategoriya yo'li, keyin ism). Abonentlar sahifasi shuni ishlatadi.
+     * - Berilmasa: eski rejim, hammasi bitta javobda (ism bo'yicha).
+     *
+     * Filtrlar: search (ism yoki telefon), group_id (ichki kategoriyalari bilan), enabled.
+     */
     public function index(Request $request)
     {
+        $request->validate([
+            'page' => ['nullable', 'integer', 'min:1'],
+            'per_page' => ['nullable', 'integer', 'min:1', 'max:500'],
+        ]);
+
         $query = Subscriber::query()
             ->with([
                 'group.parent',
                 'phones',
-            ])
-            ->orderBy('name');
+            ]);
 
         if ($request->filled('search')) {
             $search = trim($request->input('search'));
@@ -51,10 +65,64 @@ class SubscriberController extends Controller
             );
         }
 
+        if ($request->has('page') || $request->has('per_page')) {
+            // Kategoriyasizlar oxirida, qolganlari kategoriya yo'li tartibida
+            $query->orderByRaw('subscriber_group_id IS NULL');
+
+            $groupOrder = $this->groupOrderIds();
+
+            if ($groupOrder) {
+                $query->orderByRaw('FIELD(subscriber_group_id, ' . implode(',', $groupOrder) . ')');
+            }
+
+            $paginator = $query
+                ->orderBy('name')
+                ->orderBy('id')
+                ->paginate((int) $request->input('per_page', 50));
+
+            return response()->json(
+                array_merge(['success' => true], $paginator->toArray())
+            );
+        }
+
         return response()->json([
             'success' => true,
-            'data' => $query->get(),
+            'data' => $query->orderBy('name')->get(),
         ]);
+    }
+
+    /**
+     * Kategoriya ID lari to'liq yo'l (Student → 1-kurs → 101) bo'yicha tartiblangan:
+     * ota kategoriya o'z ichki kategoriyalaridan oldin, raqamlar "tabiiy" tartibda (2 < 10).
+     */
+    private function groupOrderIds(): array
+    {
+        $groups = SubscriberGroup::query()
+            ->get(['id', 'parent_id', 'name'])
+            ->keyBy('id');
+
+        $paths = [];
+
+        foreach ($groups as $group) {
+            $names = [];
+            $seen = [];
+            $current = $group;
+
+            while ($current && !isset($seen[$current->id])) {
+                $seen[$current->id] = true;
+                array_unshift($names, (string) $current->name);
+
+                $current = $current->parent_id
+                    ? $groups->get($current->parent_id)
+                    : null;
+            }
+
+            $paths[$group->id] = implode(' → ', $names);
+        }
+
+        uasort($paths, 'strnatcasecmp');
+
+        return array_map('intval', array_keys($paths));
     }
 
     /** Telefonni yagona ko'rinishga keltiradi: bo'shliq, qavs, tire olib tashlanadi. */
@@ -224,70 +292,119 @@ class SubscriberController extends Controller
     }
 
 
+    /**
+     * Excel import. Vue fayl katta bo'lsa uni 200 tadan bo'lib yuboradi,
+     * shuning uchun bir so'rovda ko'pi bilan 500 qator qabul qilinadi.
+     *
+     * Tezlik uchun: fayldagi hamma raqamlarning bazada bor-yo'qligi bitta so'rovda
+     * tekshiriladi, kategoriyalar bir marta topiladi/yaratiladi (har qator uchun emas).
+     */
     public function import(Request $request)
     {
         $validated = $request->validate([
-            'subscribers' => ['required', 'array', 'min:1'],
+            'subscribers' => ['required', 'array', 'min:1', 'max:500'],
             'subscribers.*.name' => ['required', 'string', 'max:255'],
             'subscribers.*.phone' => ['required', 'string', 'max:100'],
             'subscribers.*.category' => ['required', 'string', 'max:255'],
         ]);
 
+        $rows = $validated['subscribers'];
+
+        // Fayldagi hamma raqamlar: bazada borlari bitta so'rov bilan olinadi.
+        // Kalit "p" bilan boshlanadi: PHP "998..." kabi raqamli kalitlarni songa aylantirib yubormasligi uchun.
+        $wanted = [];
+
+        foreach ($rows as $row) {
+            foreach ($this->splitPhones($row['phone']) as $phone) {
+                $wanted[] = (string) $phone;
+            }
+        }
+
+        $takenBy = [];
+
+        foreach (array_chunk(array_unique($wanted), 1000) as $chunk) {
+            SubscriberPhone::query()
+                ->whereIn('phone', $chunk)
+                ->with('subscriber:id,name')
+                ->get()
+                ->each(function ($phone) use (&$takenBy) {
+                    $takenBy['p' . $phone->phone] = (string) $phone->subscriber?->name;
+                });
+        }
+
         $added = 0;
         $skipped = 0;
         $errors = [];
+        $groupIds = [];
 
-        foreach ($validated['subscribers'] as $index => $row) {
+        foreach ($rows as $index => $row) {
             $rowNumber = $index + 2; // Excel'da 1-qator sarlavha
 
             try {
-                DB::transaction(function () use ($row, &$added) {
-                    $phones = $this->splitPhones($row['phone']);
+                $phones = $this->splitPhones($row['phone']);
 
-                    if (count($phones) < 1) {
-                        throw new \Exception('Telefon raqami mavjud emas.');
+                if (count($phones) < 1) {
+                    throw new \Exception('Telefon raqami mavjud emas.');
+                }
+
+                if (count($phones) > 2) {
+                    throw new \Exception('Abonentda maksimal 2 ta telefon bo‘lishi mumkin (; bilan ajrating).');
+                }
+
+                foreach ($phones as $phone) {
+                    if (!preg_match('/^\+?[0-9]{3,15}$/', $phone)) {
+                        throw new \Exception("Telefon raqami noto‘g‘ri: {$phone}");
                     }
+                }
 
-                    if (count($phones) > 2) {
-                        throw new \Exception('Abonentda maksimal 2 ta telefon bo‘lishi mumkin (; bilan ajrating).');
-                    }
+                // Raqam bazada (yoki shu faylning oldingi qatorida) bo'lsa, qator o'tkazib yuboriladi
+                foreach ($phones as $phone) {
+                    $key = 'p' . $phone;
 
-                    foreach ($phones as $phone) {
-                        if (!preg_match('/^\+?[0-9]{3,15}$/', $phone)) {
-                            throw new \Exception("Telefon raqami noto‘g‘ri: {$phone}");
-                        }
-                    }
-
-                    // Raqam bazada bor bo'lsa, qator o'tkazib yuboriladi
-                    $existing = \App\Models\SubscriberPhone::query()
-                        ->whereIn('phone', $phones)
-                        ->with('subscriber:id,name')
-                        ->first();
-
-                    if ($existing) {
+                    if (isset($takenBy[$key])) {
                         throw new \RuntimeException(
-                            "Raqam bazada bor: {$existing->phone} ({$existing->subscriber?->name})"
+                            "Raqam bazada bor: {$phone} ({$takenBy[$key]})"
                         );
                     }
+                }
 
-                    $group = SubscriberGroup::firstOrCreate(
-                        ['parent_id' => null, 'name' => trim($row['category'])],
-                        [ 'enabled' => true]
-                    );
+                // Kategoriya: tekshiruvlardan keyin, tranzaksiyadan TASHQARIDA topiladi/yaratiladi
+                // (qator xato bo'lsa ham kategoriya ID si keshda yaroqli qoladi)
+                $categoryName = trim($row['category']);
+                $groupKey = mb_strtolower($categoryName);
 
+                if (!isset($groupIds[$groupKey])) {
+                    $groupIds[$groupKey] = SubscriberGroup::firstOrCreate(
+                        ['parent_id' => null, 'name' => $categoryName],
+                        ['enabled' => true]
+                    )->id;
+                }
+
+                $groupId = $groupIds[$groupKey];
+                $name = trim($row['name']);
+
+                DB::transaction(function () use ($groupId, $name, $phones) {
                     $subscriber = Subscriber::create([
-                        'subscriber_group_id' => $group->id,
-                        'name' => trim($row['name']),
+                        'subscriber_group_id' => $groupId,
+                        'name' => $name,
                         'enabled' => true,
                     ]);
 
-                    $this->syncPhones($subscriber, array_map(
-                        fn($p) => ['phone' => $p],
-                        $phones
-                    ));
-
-                    $added++;
+                    $subscriber->phones()->createMany(
+                        array_map(fn ($phone, $i) => [
+                            'phone' => $phone,
+                            'label' => $i === 0 ? 'Asosiy' : 'Qo‘shimcha',
+                            'is_primary' => $i === 0,
+                            'enabled' => true,
+                        ], $phones, array_keys($phones))
+                    );
                 });
+
+                foreach ($phones as $phone) {
+                    $takenBy['p' . $phone] = $name;
+                }
+
+                $added++;
             } catch (\RuntimeException $e) {
                 $skipped++;
                 $errors[] = ['row' => $rowNumber, 'message' => $e->getMessage()];
@@ -304,7 +421,7 @@ class SubscriberController extends Controller
                 'updated' => 0,
                 'skipped' => $skipped,
                 'errors' => $errors,
-                'total' => count($validated['subscribers']),
+                'total' => count($rows),
             ],
         ]);
     }
